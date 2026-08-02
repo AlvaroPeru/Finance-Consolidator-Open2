@@ -395,21 +395,24 @@ def write_pl_sheet(worksheet, formats, title, periods, period_kind, currency_lab
     for c in range(2, n_cols):
         col_letters.append(col_letter(c))
 
-    def sumifs_formula(col_letter_, code, period, period_kind):
-        b_ref = f"$B{{row}}"
+    def date_filter_for(period, period_kind):
         if period_kind == "month":
             y, m = period.year, period.month
             ny, nm = (y, m + 1) if m < 12 else (y + 1, 1)
-            date_filter = (
+            return (
                 f'Database!$B:$B,">="&DATE({y},{m},1),'
                 f'Database!$B:$B,"<"&DATE({ny},{nm},1)'
             )
         else:
             y = period
-            date_filter = (
+            return (
                 f'Database!$B:$B,">="&DATE({y},1,1),'
                 f'Database!$B:$B,"<"&DATE({y + 1},1,1)'
             )
+
+    def sumifs_formula(col_letter_, code, period, period_kind):
+        b_ref = f"$B{{row}}"
+        date_filter = date_filter_for(period, period_kind)
         return (
             f'=SUMIFS(Database!$D:$D,Database!$G:$G,{b_ref},'
             f'Database!$F:$F,"P&L",{date_filter})'
@@ -495,6 +498,46 @@ def write_pl_sheet(worksheet, formats, title, periods, period_kind, currency_lab
         ebitda_row, "EBITDA",
         lambda cl: f"={cl}{gp_excel}-SUM({cl}{opex_first}:{cl}{opex_last})"
     )
+    row += 1
+
+    # --- Cross-check: Profit as reported directly in the source files ---
+    # (Database rows with Category = "Profit" and Type = "Calculated"), plus
+    # the variance against the formula-driven EBITDA above. Variance should
+    # be 0 for every period if the COA mapping is complete and correct.
+    row += 1  # blank spacer row
+    profit_check_row = row
+    worksheet.write(profit_check_row, 1, "Profit (per source file)", formats["check_label"])
+    for c, period in enumerate(periods, start=2):
+        cl = col_letter(c)
+        date_filter = date_filter_for(period, period_kind)
+        formula = (
+            f'=SUMIFS(Database!$D:$D,Database!$C:$C,"Profit",'
+            f'Database!$F:$F,"Calculated",{date_filter})'
+        )
+        worksheet.write_formula(profit_check_row, c, formula, formats["money_check"])
+    row += 1
+
+    variance_row = row
+    worksheet.write(variance_row, 1, "Variance (EBITDA - Profit)", formats["check_label"])
+    ebitda_excel = ebitda_row + 1
+    profit_check_excel = profit_check_row + 1
+    for c, period in enumerate(periods, start=2):
+        cl = col_letter(c)
+        worksheet.write_formula(
+            variance_row, c, f"={cl}{ebitda_excel}-{cl}{profit_check_excel}", formats["money_check"]
+        )
+    last_col_letter = col_letter(n_cols - 1)
+    variance_excel_row = variance_row + 1
+    worksheet.conditional_format(
+        f"C{variance_excel_row}:{last_col_letter}{variance_excel_row}",
+        {
+            "type": "cell",
+            "criteria": "not between",
+            "minimum": -0.01,
+            "maximum": 0.01,
+            "format": formats["variance_flag"],
+        },
+    )
 
     worksheet.set_column(0, 0, 12)
     worksheet.set_column(1, 1, 30)
@@ -515,6 +558,9 @@ def create_excel_output(database, transactions, raw, log):
             "money": workbook.add_format({"num_format": "#,##0.00"}),
             "money_bold": workbook.add_format({"num_format": "#,##0.00", "bold": True, "top": 1}),
             "date": workbook.add_format({"num_format": "yyyy-mm-dd"}),
+            "check_label": workbook.add_format({"italic": True, "font_color": "#555555"}),
+            "money_check": workbook.add_format({"num_format": "#,##0.00", "italic": True, "font_color": "#555555"}),
+            "variance_flag": workbook.add_format({"num_format": "#,##0.00", "bold": True, "font_color": "#CC0000", "bg_color": "#FDE9E9"}),
         }
 
         # --- Proposed COA ---
