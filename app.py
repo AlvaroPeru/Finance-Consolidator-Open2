@@ -4,11 +4,15 @@ import numpy as np
 import re
 from io import BytesIO
 from datetime import datetime
+from dateutil.relativedelta import relativedelta
 
 st.set_page_config(page_title="Excel Consolidator", layout="wide")
 
 st.title("Excel Consolidator")
-st.write("Upload multiple Excel files and create one consolidated Excel database.")
+st.write(
+    "Sube los reportes mensuales (Canadian Taxes) y genera un libro consolidado "
+    "con las hojas Database, Proposed COA, P&L y Annual P&L, todo formulado en Excel."
+)
 
 uploaded_files = st.file_uploader(
     "Upload Excel files",
@@ -16,15 +20,53 @@ uploaded_files = st.file_uploader(
     accept_multiple_files=True
 )
 
+# ---------------------------------------------------------------------------
+# Chart of Accounts (matches 'Proposed COA' in the reference workbook)
+# COA_Code -> (COA_Name, Category_Type, Statement, P&L Section)
+# ---------------------------------------------------------------------------
+PROPOSED_COA = [
+    (4000, "Rental Revenue - Airbnb", "Revenue", "P&L", "Revenue"),
+    (4010, "Payment for extra services", "Revenue", "P&L", "Revenue"),
+    (5010, "Utilities", "Expense", "P&L", "Direct Costs / COGS"),
+    (6000, "Advertising", "Expense", "P&L", "Operating Expenses"),
+    (6010, "Maintenance and repairs", "Expense", "P&L", "Operating Expenses"),
+    (6030, "Property Taxes", "Expense", "P&L", "Operating Expenses"),
+    (6040, "Management and administration fees", "Expense", "P&L", "Operating Expenses"),
+    (6050, "Salaries, wages", "Expense", "P&L", "Operating Expenses"),
+    (6999, "Uncategorized Expense", "Expense", "P&L", "Operating Expenses"),
+]
+
+# Category text (as it appears in the source files) -> COA_Name.
+# Only categories whose wording differs from the COA name need an entry here.
+# Anything not listed falls back to COA_Name = Category (identity mapping).
+CATEGORY_TO_COA_NAME = {
+    "Gross Rent": "Rental Revenue - Airbnb",
+}
+
+# Rows that are subtotals computed inside the source sheet itself, not raw
+# P&L line items pulled from the COA.
+CALCULATED_LABELS = {"total expenses", "profit"}
+
+# P&L sheet layout: mirrors the reference workbook row-by-row.
+# Each tuple: (row_kind, coa_code or None, label)
+#   "revenue_account" / "cogs_account" / "opex_account" -> pulls a COA code
+#   "net_revenue" / "cogs_total" / "gross_profit" / "opex_total" / "ebitda" -> subtotal rows
+REVENUE_CODES = [4000, 4010]
+COGS_CODES = [5010]
+OPEX_CODES = [6000, 6010, 6030, 6040, 6050]
+
+
 def clean_text(value):
     if pd.isna(value):
         return ""
     return str(value).strip()
 
+
 def clean_column_name(value):
     value = clean_text(value)
     value = re.sub(r"\s+", " ", value)
     return value if value else "Unnamed"
+
 
 def extract_period_from_file_name(file_name):
     text = file_name.lower()
@@ -53,22 +95,24 @@ def extract_period_from_file_name(file_name):
         return f"{year}-{month}-01"
     return None
 
+
 def find_date_in_sheet(raw):
     for value in raw.to_numpy().flatten():
         if isinstance(value, (datetime, pd.Timestamp)):
             return pd.to_datetime(value).date().isoformat()
     return None
 
+
 def detect_transaction_header(raw):
     for idx in range(min(40, len(raw))):
         row_values = [clean_text(x).lower() for x in raw.iloc[idx].tolist()]
-        row_joined = " | ".join(row_values)
         has_date = "date" in row_values
         has_transaction = "transaction" in row_values
         has_amount = ("out" in row_values) or ("in" in row_values) or ("amount" in row_values)
         if has_date and has_transaction and has_amount:
             return idx
     return None
+
 
 def parse_transaction_sheet(raw, header_row, source_file, source_sheet):
     header = [clean_column_name(x) for x in raw.iloc[header_row].tolist()]
@@ -85,40 +129,56 @@ def parse_transaction_sheet(raw, header_row, source_file, source_sheet):
     data.insert(1, "Source_Sheet", source_sheet)
     return data
 
+
 def parse_monthly_summary(raw, source_file, source_sheet):
+    """
+    Scans a monthly P&L-style sheet and returns rows shaped exactly like the
+    reference workbook's Database sheet:
+    Source_File | Period | Category | USD | CAD | Type | COA_Name
+    (COA_Code / Category_Type / Statement / P&L Section are added later as
+    live Excel formulas, not computed here.)
+    """
     period = find_date_in_sheet(raw) or extract_period_from_file_name(source_file)
-    exchange_rate = None
     records = []
 
     for i in range(len(raw)):
         row = raw.iloc[i].tolist()
         row_text = [clean_text(x).lower() for x in row]
-        if "exchange rate" in row_text:
-            for value in row:
-                num = pd.to_numeric(value, errors="coerce")
-                if pd.notna(num) and num > 0:
-                    exchange_rate = float(num)
+        is_exchange_row = "exchange rate" in row_text
 
-    for i in range(len(raw)):
-        row = raw.iloc[i].tolist()
         for j in range(len(row) - 2):
             category = clean_text(row[j])
             usd = pd.to_numeric(row[j + 1], errors="coerce")
             cad = pd.to_numeric(row[j + 2], errors="coerce")
-            if category and pd.notna(usd) and pd.notna(cad):
-                cat_lower = category.lower()
-                if cat_lower not in ["usd", "cad"] and not category.startswith("*"):
-                    records.append({
-                        "Source_File": source_file,
-                        "Source_Sheet": source_sheet,
-                        "Period": period,
-                        "Category": category,
-                        "USD": float(usd),
-                        "CAD": float(cad),
-                        "Exchange_Rate": exchange_rate
-                    })
+            if not category or pd.isna(usd) or pd.isna(cad):
+                continue
+
+            cat_lower = category.lower()
+            if cat_lower in ["usd", "cad", "exchange rate"] or category.startswith("*"):
+                continue
+
+            if is_exchange_row:
+                row_type = "Exchange Rate"
+                coa_name = None
+            elif cat_lower in CALCULATED_LABELS:
+                row_type = "Calculated"
+                coa_name = None
+            else:
+                row_type = "P&L"
+                coa_name = CATEGORY_TO_COA_NAME.get(category, category)
+
+            records.append({
+                "Source_File": source_file,
+                "Period": period,
+                "Category": category,
+                "USD": float(usd),
+                "CAD": float(cad),
+                "Type": row_type,
+                "COA_Name": coa_name,
+            })
 
     return pd.DataFrame(records)
+
 
 def parse_generic_sheet(raw, source_file, source_sheet):
     best_row = None
@@ -141,9 +201,10 @@ def parse_generic_sheet(raw, source_file, source_sheet):
     data.insert(1, "Source_Sheet", source_sheet)
     return data
 
+
 def process_files(files):
+    database_rows = []
     transactions = []
-    monthly_summaries = []
     raw_tables = []
     log = []
 
@@ -168,8 +229,8 @@ def process_files(files):
                 else:
                     summary = parse_monthly_summary(raw, file.name, sheet)
                     if not summary.empty:
-                        monthly_summaries.append(summary)
-                        log.append({"File": file.name, "Sheet": sheet, "Status": "Loaded as monthly summary", "Rows": len(summary)})
+                        database_rows.append(summary)
+                        log.append({"File": file.name, "Sheet": sheet, "Status": "Loaded into Database", "Rows": len(summary)})
                     else:
                         df = parse_generic_sheet(raw, file.name, sheet)
                         raw_tables.append(df)
@@ -178,64 +239,325 @@ def process_files(files):
         except Exception as e:
             log.append({"File": getattr(file, "name", "Unknown"), "Sheet": "", "Status": f"Error: {e}"})
 
+    database = pd.concat(database_rows, ignore_index=True, sort=False) if database_rows else pd.DataFrame(
+        columns=["Source_File", "Period", "Category", "USD", "CAD", "Type", "COA_Name"]
+    )
+    if not database.empty:
+        database["Period"] = pd.to_datetime(database["Period"], errors="coerce")
+        database = database.sort_values(["Period", "Source_File"]).reset_index(drop=True)
+
     final_transactions = pd.concat(transactions, ignore_index=True, sort=False) if transactions else pd.DataFrame()
-    final_monthly = pd.concat(monthly_summaries, ignore_index=True, sort=False) if monthly_summaries else pd.DataFrame()
     final_raw = pd.concat(raw_tables, ignore_index=True, sort=False) if raw_tables else pd.DataFrame()
     process_log = pd.DataFrame(log)
 
-    return final_transactions, final_monthly, final_raw, process_log
+    return database, final_transactions, final_raw, process_log
 
-def create_excel_output(transactions, monthly, raw, log):
+
+def month_range(start, end):
+    months = []
+    cur = start
+    while cur <= end:
+        months.append(cur)
+        cur = cur + relativedelta(months=1)
+    return months
+
+
+def write_proposed_coa(workbook, worksheet, formats):
+    headers = ["COA_Code", "COA_Name", "Category_Type", "Statement", "Feeds / P&L Section"]
+    for c, h in enumerate(headers):
+        worksheet.write(0, c, h, formats["header"])
+    for r, (code, name, cat_type, statement, section) in enumerate(PROPOSED_COA, start=1):
+        worksheet.write(r, 0, code)
+        worksheet.write(r, 1, name)
+        worksheet.write(r, 2, cat_type)
+        worksheet.write(r, 3, statement)
+        worksheet.write(r, 4, section)
+    worksheet.set_column(0, 0, 12)
+    worksheet.set_column(1, 1, 34)
+    worksheet.set_column(2, 4, 18)
+    worksheet.freeze_panes(1, 0)
+
+
+def write_database(workbook, worksheet, database, formats):
+    headers = ["Source_File", "Period", "Category", "USD", "CAD", "Type",
+               "COA_Name", "COA_Code", "Category_Type", "Statement", "P&L Section"]
+    for c, h in enumerate(headers):
+        worksheet.write(0, c, h, formats["header"])
+
+    for i, row in database.reset_index(drop=True).iterrows():
+        r = i + 1  # 0-indexed row on sheet, header is row 0
+        excel_row = r + 1  # 1-indexed for formula references (Excel row number)
+        worksheet.write(r, 0, row["Source_File"])
+        if pd.notna(row["Period"]):
+            worksheet.write_datetime(r, 1, row["Period"].to_pydatetime(), formats["date"])
+        else:
+            worksheet.write(r, 1, None)
+        worksheet.write(r, 2, row["Category"])
+        worksheet.write_number(r, 3, row["USD"], formats["money"])
+        worksheet.write_number(r, 4, row["CAD"], formats["money"])
+        worksheet.write(r, 5, row["Type"])
+        worksheet.write(r, 6, row["COA_Name"] if pd.notna(row["COA_Name"]) else None)
+
+        g_ref = f"$G{excel_row}"
+        worksheet.write_formula(
+            r, 7, f"=IFERROR(INDEX('Proposed COA'!$A:$A,MATCH({g_ref},'Proposed COA'!$B:$B,0)),\"\")"
+        )
+        worksheet.write_formula(
+            r, 8, f"=IFERROR(INDEX('Proposed COA'!$C:$C,MATCH({g_ref},'Proposed COA'!$B:$B,0)),\"\")"
+        )
+        worksheet.write_formula(
+            r, 9, f"=IFERROR(INDEX('Proposed COA'!$D:$D,MATCH({g_ref},'Proposed COA'!$B:$B,0)),\"\")"
+        )
+        worksheet.write_formula(
+            r, 10, f"=IFERROR(INDEX('Proposed COA'!$E:$E,MATCH({g_ref},'Proposed COA'!$B:$B,0)),\"\")"
+        )
+
+    worksheet.set_column(0, 0, 32)
+    worksheet.set_column(1, 1, 12)
+    worksheet.set_column(2, 2, 26)
+    worksheet.set_column(3, 4, 14)
+    worksheet.set_column(5, 5, 14)
+    worksheet.set_column(6, 6, 30)
+    worksheet.set_column(7, 10, 16)
+    worksheet.freeze_panes(1, 0)
+    if len(database):
+        worksheet.autofilter(0, 0, len(database), 10)
+
+
+def coa_name_for(code):
+    for c, name, *_ in PROPOSED_COA:
+        if c == code:
+            return name
+    return ""
+
+
+def write_pl_sheet(worksheet, formats, title, periods, period_kind, currency_label):
+    """
+    period_kind: "month" or "year"
+    periods: list of datetime (first of month) for "month", or list of ints for "year"
+    """
+    worksheet.write(0, 0, f"{title} ({currency_label})", formats["title"])
+    worksheet.write(1, 0, "COA_Code", formats["header"])
+    worksheet.write(1, 1, "COA_Name", formats["header"])
+
+    col_letters = []
+    for c, period in enumerate(periods, start=2):
+        if period_kind == "month":
+            header_label = period.strftime("%b-%Y")
+        else:
+            header_label = str(period)
+        worksheet.write(1, c, header_label, formats["header"])
+
+    n_cols = 2 + len(periods)
+    from openpyxl.utils import get_column_letter  # only used for letter math, safe dep
+
+    def col_letter(idx):
+        return get_column_letter(idx + 1)
+
+    for c in range(2, n_cols):
+        col_letters.append(col_letter(c))
+
+    def sumifs_formula(col_letter_, code, period, period_kind):
+        b_ref = f"$B{{row}}"
+        if period_kind == "month":
+            y, m = period.year, period.month
+            ny, nm = (y, m + 1) if m < 12 else (y + 1, 1)
+            date_filter = (
+                f'Database!$B:$B,">="&DATE({y},{m},1),'
+                f'Database!$B:$B,"<"&DATE({ny},{nm},1)'
+            )
+        else:
+            y = period
+            date_filter = (
+                f'Database!$B:$B,">="&DATE({y},1,1),'
+                f'Database!$B:$B,"<"&DATE({y + 1},1,1)'
+            )
+        return (
+            f'=SUMIFS(Database!$D:$D,Database!$G:$G,{b_ref},'
+            f'Database!$F:$F,"P&L",{date_filter})'
+        )
+
+    row = 2  # 0-indexed; row 3 in Excel (1-indexed) matches reference layout
+
+    def write_label_row(row_idx, label):
+        worksheet.write(row_idx, 1, label, formats["section"])
+
+    def write_account_row(row_idx, code):
+        excel_row = row_idx + 1
+        worksheet.write(row_idx, 0, code)
+        worksheet.write_formula(
+            row_idx, 1,
+            f"=IFERROR(VLOOKUP(A{excel_row},'Proposed COA'!$A:$B,2,FALSE),\"\")"
+        )
+        for c, period in enumerate(periods, start=2):
+            cl = col_letter(c)
+            f = sumifs_formula(cl, code, period, period_kind).replace("{row}", str(excel_row))
+            worksheet.write_formula(row_idx, c, f, formats["money"])
+        return row_idx
+
+    def write_subtotal_row(row_idx, label, formula_builder):
+        worksheet.write(row_idx, 1, label, formats["subtotal"])
+        for c, period in enumerate(periods, start=2):
+            cl = col_letter(c)
+            worksheet.write_formula(row_idx, c, formula_builder(cl), formats["money_bold"])
+
+    # REVENUE
+    write_label_row(row, "REVENUE")
+    row += 1
+    revenue_rows = []
+    for code in REVENUE_CODES:
+        revenue_rows.append(row)
+        write_account_row(row, code)
+        row += 1
+    net_rev_row = row
+    rev_first, rev_last = revenue_rows[0] + 1, revenue_rows[-1] + 1
+    write_subtotal_row(row, "Net Revenue", lambda cl: f"=SUM({cl}{rev_first}:{cl}{rev_last})")
+    row += 1
+
+    # DIRECT COSTS / COGS
+    cogs_header_row = row
+    cogs_rows = []
+    row += 1
+    for code in COGS_CODES:
+        cogs_rows.append(row)
+        write_account_row(row, code)
+        row += 1
+    cogs_first, cogs_last = cogs_rows[0] + 1, cogs_rows[-1] + 1
+    worksheet.write(cogs_header_row, 1, "DIRECT COSTS / COGS", formats["section"])
+    for c, period in enumerate(periods, start=2):
+        cl = col_letter(c)
+        worksheet.write_formula(cogs_header_row, c, f"=+SUM({cl}{cogs_first}:{cl}{cogs_last})", formats["money_bold"])
+
+    gross_profit_row = row
+    net_rev_excel = net_rev_row + 1
+    cogs_header_excel = cogs_header_row + 1
+    write_subtotal_row(
+        gross_profit_row, "Gross Profit",
+        lambda cl: f"={cl}{net_rev_excel}-{cl}{cogs_header_excel}"
+    )
+    row += 1
+
+    # OPERATING EXPENSES
+    opex_header_row = row
+    row += 1
+    opex_rows = []
+    for code in OPEX_CODES:
+        opex_rows.append(row)
+        write_account_row(row, code)
+        row += 1
+    opex_first, opex_last = opex_rows[0] + 1, opex_rows[-1] + 1
+    worksheet.write(opex_header_row, 1, "OPERATING EXPENSES", formats["section"])
+    for c, period in enumerate(periods, start=2):
+        cl = col_letter(c)
+        worksheet.write_formula(opex_header_row, c, f"=+SUM({cl}{opex_first}:{cl}{opex_last})", formats["money_bold"])
+
+    ebitda_row = row
+    gp_excel = gross_profit_row + 1
+    write_subtotal_row(
+        ebitda_row, "EBITDA",
+        lambda cl: f"={cl}{gp_excel}-SUM({cl}{opex_first}:{cl}{opex_last})"
+    )
+
+    worksheet.set_column(0, 0, 12)
+    worksheet.set_column(1, 1, 30)
+    worksheet.set_column(2, n_cols - 1, 13)
+    worksheet.freeze_panes(2, 2)
+
+
+def create_excel_output(database, transactions, raw, log):
     output = BytesIO()
     with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+        workbook = writer.book
+
+        formats = {
+            "header": workbook.add_format({"bold": True, "bg_color": "#D9EAF7", "border": 1}),
+            "title": workbook.add_format({"bold": True, "font_size": 13}),
+            "section": workbook.add_format({"bold": True, "bg_color": "#F2F2F2"}),
+            "subtotal": workbook.add_format({"bold": True, "top": 1}),
+            "money": workbook.add_format({"num_format": "#,##0.00"}),
+            "money_bold": workbook.add_format({"num_format": "#,##0.00", "bold": True, "top": 1}),
+            "date": workbook.add_format({"num_format": "yyyy-mm-dd"}),
+        }
+
+        # --- Proposed COA ---
+        coa_ws = workbook.add_worksheet("Proposed COA")
+        write_proposed_coa(workbook, coa_ws, formats)
+
+        # --- Database ---
+        db_ws = workbook.add_worksheet("Database")
+        write_database(workbook, db_ws, database, formats)
+
+        # --- P&L (monthly) + Annual P&L ---
+        if not database.empty and database["Period"].notna().any():
+            min_p = database["Period"].min()
+            max_p = database["Period"].max()
+            start = datetime(min_p.year, 1, 1)
+            end = datetime(max_p.year, 12, 1)
+            months = month_range(start, end)
+            years = list(range(min_p.year, max_p.year + 1))
+
+            pl_ws = workbook.add_worksheet("P&L")
+            write_pl_sheet(pl_ws, formats, "P&L", months, "month", "USD")
+
+            annual_ws = workbook.add_worksheet("Annual P&L")
+            write_pl_sheet(annual_ws, formats, "Annual P&L", years, "year", "USD")
+
+        # --- Diagnostics ---
         if not transactions.empty:
             transactions.to_excel(writer, sheet_name="Transactions", index=False)
-        if not monthly.empty:
-            monthly.to_excel(writer, sheet_name="Monthly_Summary", index=False)
+            writer.sheets["Transactions"].freeze_panes(1, 0)
         if not raw.empty:
             raw.to_excel(writer, sheet_name="Generic_Raw_Tables", index=False)
+            writer.sheets["Generic_Raw_Tables"].freeze_panes(1, 0)
+
         log.to_excel(writer, sheet_name="Import_Log", index=False)
-
-        workbook = writer.book
-        money_fmt = workbook.add_format({"num_format": "#,##0.00"})
-        date_fmt = workbook.add_format({"num_format": "yyyy-mm-dd"})
-        header_fmt = workbook.add_format({"bold": True, "bg_color": "#D9EAF7", "border": 1})
-
-        for sheet_name in writer.sheets:
-            worksheet = writer.sheets[sheet_name]
-            worksheet.freeze_panes(1, 0)
-            worksheet.set_row(0, None, header_fmt)
-            worksheet.autofilter(0, 0, 0, 20)
-            worksheet.set_column(0, 1, 28)
-            worksheet.set_column(2, 20, 18)
-            if sheet_name in ["Transactions", "Monthly_Summary"]:
-                worksheet.set_column(0, 30, 18, money_fmt)
+        writer.sheets["Import_Log"].freeze_panes(1, 0)
+        writer.sheets["Import_Log"].set_column(0, 2, 34)
 
     output.seek(0)
     return output
 
+
 if uploaded_files:
-    transactions, monthly, raw, log = process_files(uploaded_files)
+    database, transactions, raw, log = process_files(uploaded_files)
 
     st.subheader("Import Log")
     st.dataframe(log, use_container_width=True)
 
+    # Flag categories that won't resolve against Proposed COA
+    if not database.empty:
+        pl_rows = database[database["Type"] == "P&L"]
+        known_names = {name for _, name, *_ in PROPOSED_COA}
+        unmapped = sorted(set(pl_rows["COA_Name"].dropna()) - known_names)
+        if unmapped:
+            st.warning(
+                "Estas categorías no coinciden con ningún COA_Name en 'Proposed COA' — "
+                "sus fórmulas quedarán en blanco hasta que agregues una fila para ellas: "
+                + ", ".join(unmapped)
+            )
+
     st.subheader("Preview")
-    tab1, tab2, tab3 = st.tabs(["Transactions", "Monthly Summary", "Generic Raw Tables"])
+    tab1, tab2, tab3, tab4 = st.tabs(["Database", "Proposed COA", "Transactions", "Generic Raw Tables"])
 
     with tab1:
+        st.write(f"Rows: {len(database)}")
+        st.dataframe(database.head(200), use_container_width=True)
+
+    with tab2:
+        st.dataframe(pd.DataFrame(
+            PROPOSED_COA,
+            columns=["COA_Code", "COA_Name", "Category_Type", "Statement", "Feeds / P&L Section"]
+        ), use_container_width=True)
+
+    with tab3:
         st.write(f"Rows: {len(transactions)}")
         st.dataframe(transactions.head(100), use_container_width=True)
 
-    with tab2:
-        st.write(f"Rows: {len(monthly)}")
-        st.dataframe(monthly.head(100), use_container_width=True)
-
-    with tab3:
+    with tab4:
         st.write(f"Rows: {len(raw)}")
         st.dataframe(raw.head(100), use_container_width=True)
 
-    excel_file = create_excel_output(transactions, monthly, raw, log)
+    excel_file = create_excel_output(database, transactions, raw, log)
 
     st.download_button(
         label="Download consolidated Excel",
