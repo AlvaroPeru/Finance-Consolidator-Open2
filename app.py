@@ -43,6 +43,12 @@ CATEGORY_TO_COA_NAME = {
     "Gross Rent": "Rental Revenue - Airbnb",
 }
 
+# Known typos/variants seen in the source files, mapped to the correct
+# category text before it's looked up against Proposed COA.
+CATEGORY_ALIASES = {
+    "Payment for extr services": "Payment for extra services",
+}
+
 # Rows that are subtotals computed inside the source sheet itself, not raw
 # P&L line items pulled from the COA.
 CALCULATED_LABELS = {"total expenses", "profit"}
@@ -59,7 +65,29 @@ OPEX_CODES = [6000, 6010, 6030, 6040, 6050]
 def clean_text(value):
     if pd.isna(value):
         return ""
-    return str(value).strip()
+    text = str(value).strip()
+    text = re.sub(r"\s+", " ", text)  # collapse internal whitespace runs
+    return text
+
+
+def is_pure_number(text):
+    """True if text is nothing but a number (with optional thousands separators),
+    e.g. '3142.07' or '3,142.07'. Used to catch the stray 'Exchange Rate' row
+    whose 'Category' cell is actually a duplicated USD amount, not a label."""
+    if not text:
+        return False
+    candidate = text.replace(",", "").replace("$", "").strip()
+    try:
+        float(candidate)
+        return True
+    except ValueError:
+        return False
+
+
+def strip_footnote_marks(text):
+    """Strip trailing footnote markers (e.g. 'Management and administration fees*'
+    or '... fees *') so they still match the Proposed COA name."""
+    return text.rstrip("* ").strip()
 
 
 def clean_column_name(value):
@@ -143,8 +171,6 @@ def parse_monthly_summary(raw, source_file, source_sheet):
 
     for i in range(len(raw)):
         row = raw.iloc[i].tolist()
-        row_text = [clean_text(x).lower() for x in row]
-        is_exchange_row = "exchange rate" in row_text
 
         for j in range(len(row) - 2):
             category = clean_text(row[j])
@@ -154,10 +180,18 @@ def parse_monthly_summary(raw, source_file, source_sheet):
                 continue
 
             cat_lower = category.lower()
-            if cat_lower in ["usd", "cad", "exchange rate"] or category.startswith("*"):
+            if cat_lower in ["usd", "cad"] or category.startswith("*"):
+                continue
+            if "exchange rate" in cat_lower or "fx rate" in cat_lower or "tipo de cambio" in cat_lower:
                 continue
 
-            if is_exchange_row:
+            # The source sheets carry a stray "Exchange Rate" row whose own
+            # label cell rarely lines up with the numbers (varies file to
+            # file), but the artifact itself is unmistakable: its "Category"
+            # is a plain number (it's actually a duplicated USD amount from
+            # the row above), not a text label. Detect it on the value shape
+            # itself instead of hunting for the word "exchange" nearby.
+            if is_pure_number(category):
                 row_type = "Exchange Rate"
                 coa_name = None
             elif cat_lower in CALCULATED_LABELS:
@@ -165,7 +199,11 @@ def parse_monthly_summary(raw, source_file, source_sheet):
                 coa_name = None
             else:
                 row_type = "P&L"
-                coa_name = CATEGORY_TO_COA_NAME.get(category, category)
+                # Footnote markers ("*") and known typos in the source files
+                # shouldn't break the COA match.
+                lookup_key = strip_footnote_marks(category)
+                lookup_key = CATEGORY_ALIASES.get(lookup_key, lookup_key)
+                coa_name = CATEGORY_TO_COA_NAME.get(lookup_key, lookup_key)
 
             records.append({
                 "Source_File": source_file,
